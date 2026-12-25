@@ -1,0 +1,10 @@
+PLE dev-eval compute repo
+Copyright 2026 René Bello
+
+The workflow in .github/workflows/dev-eval.yml and this repository's
+README are original work by René Bello, licensed under the Apache
+License, Version 2.0 (see LICENSE).
+
+This repository contains no harness code, no task data and no
+artifacts: the entry and the PLE kit are checked out per job on the
+runner and deleted as plaintext before the job ends.

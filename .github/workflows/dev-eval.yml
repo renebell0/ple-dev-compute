@@ -1,14 +1,18 @@
 # PLE dev-set evaluation on GitHub-hosted runners (public compute repo).
 #
-# This repository contains ONLY this workflow and its README. The entry
-# (harness) lives in a private repository and is checked out per job
-# with a token secret; artifacts/results are encrypted with openssl
-# AES-256 before upload and plaintext is deleted, so nothing of the
-# harness, the dev tasks or the artifacts is public or in logs.
-# Manual dispatch only; nothing runs on push.
+# This repository contains ONLY this workflow, its README, LICENSE and
+# NOTICE. The entry (harness) lives in a private repository and is
+# checked out per job with a token secret; artifacts/results are
+# encrypted with openssl AES-256 before upload and plaintext is deleted
+# by an EXIT trap in the same step, so nothing of the harness, the dev
+# tasks or the artifacts is public or in logs. Eval stdout goes to a
+# file inside the encrypted bundle; the public log shows only the exit
+# code and a summary line. Manual dispatch only; nothing runs on push.
 #
 # Configuration (names only; values are GitHub secrets/variables that
-# Ale loads by hand, never committed):
+# the maintainer loads by hand, never committed). The plan job
+# preflights every one of them and aborts before any eval job starts
+# if any is missing (only names are logged):
 #   vars.ENTRY_REPO     owner/repo of the private entry repository
 #   vars.PLE_KIT_REPO   owner/repo of the PLE kit clone
 #   secrets.ENTRY_REPO_TOKEN   fine-grained PAT, read-only, entry repo
@@ -16,18 +20,32 @@
 #                              terms accepted on that account first)
 #   secrets.ADAPTION_API_KEY   Adaption key (dev model + judge via the
 #                              entry's tools/adaption_proxy.py)
-#   secrets.ARTIFACT_PASSPHRASE  passphrase for the encrypted bundle
+#   secrets.ARTIFACT_PASSPHRASE  passphrase for the encrypted bundle,
+#                              at least 16 characters (preflighted)
 #
-# Model route (documented in the Writeup): dev artifacts are generated
-# on Adaption (personal API) through the proxy; judge is
-# qwen3.5-397b through the same proxy. The submitted entry keeps a
+# Model route and a declared discrepancy: dev artifacts would be
+# generated on Adaption (personal API) through the proxy; judge is
+# qwen3.5-397b through the same proxy (that judge only approximates
+# the leaderboard judge). The submitted entry keeps a
 # google-cloud/<id> model_api; only the runner copy is rewritten to
-# openai-compatible/<dev model> for the run.
+# openai-compatible/<dev model> for the run. WARNING, unresolved: the
+# cloned kit's docs/rules.md requires committed artifacts to come from
+# the declared model_api, while the official Kaggle competition page
+# has allowed a documented local/personal model for dev artifacts and
+# changing model_api afterwards. Those two statements conflict. This
+# workflow does not claim the personal-model route is permitted: the
+# official page in force must be re-verified before any artifacts from
+# this route are delivered, and the Writeup must document the route.
 #
 # Known limits: standard runner 4 CPU / 16 GB RAM; the heaviest MCP
 # world tasks (~17 GB images) may not fit and score 0, declared.
 # Job cap is 6 h; eval is wrapped at 5 h 30 so encryption/upload
 # always has margin (a task needing the full 6 h is cut, declared).
+# Actions are pinned by major tag, not commit SHA: the SHAs could not
+# be verified against official sources when this was written, and an
+# unverified SHA copied from a blog would be worse than a tag.
+# Residual, declared: pin checkout/upload-artifact/setup-uv by SHA
+# after verifying each in its own repository.
 
 name: dev-eval
 
@@ -47,12 +65,18 @@ on:
         required: true
         default: "data-center-site-model"
       max_parallel:
-        description: "Matrix jobs at once (5-10 recommended)"
+        description: "Matrix jobs at once (clamped to 1-10)"
         required: true
-        default: "5"
+        type: number
+        default: 5
 
 permissions:
   contents: read
+
+# One run per dev model at a time; queued runs are never cancelled.
+concurrency:
+  group: dev-eval-${{ inputs.model }}
+  cancel-in-progress: false
 
 jobs:
   plan:
@@ -60,16 +84,86 @@ jobs:
     timeout-minutes: 5
     outputs:
       tasks: ${{ steps.pick.outputs.tasks }}
+      max_parallel: ${{ steps.pick.outputs.max_parallel }}
     steps:
+      - name: Preflight secrets and variables (names only in log)
+        env:
+          ENTRY_REPO: ${{ vars.ENTRY_REPO }}
+          PLE_KIT_REPO: ${{ vars.PLE_KIT_REPO }}
+          ENTRY_REPO_TOKEN: ${{ secrets.ENTRY_REPO_TOKEN }}
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+          ADAPTION_API_KEY: ${{ secrets.ADAPTION_API_KEY }}
+          ARTIFACT_PASSPHRASE: ${{ secrets.ARTIFACT_PASSPHRASE }}
+        run: |
+          missing=""
+          for name in ENTRY_REPO PLE_KIT_REPO ENTRY_REPO_TOKEN \
+              HF_TOKEN ADAPTION_API_KEY ARTIFACT_PASSPHRASE; do
+            if [ -z "${!name}" ]; then
+              missing="$missing $name"
+            else
+              echo "present: $name"
+            fi
+          done
+          if [ -n "$missing" ]; then
+            echo "Missing configuration (names only):$missing"
+            exit 1
+          fi
+          if [ "${#ARTIFACT_PASSPHRASE}" -lt 16 ]; then
+            echo "ARTIFACT_PASSPHRASE is shorter than 16 characters"
+            exit 1
+          fi
+          echo "preflight ok"
+
       - id: pick
         env:
           INPUT_TASKS: ${{ inputs.tasks }}
+          INPUT_MAX_PARALLEL: ${{ inputs.max_parallel }}
         run: |
-          if [ "$INPUT_TASKS" = "all" ]; then
-            echo 'tasks=["data-hall-mep-routing","fire-test-validation-memo","data-hall-mep-routing-offset","eor-review-corrections","foundation-strategy","landscape-sheet-revision","data-center-site-model","engineers-estimate-check","footing-settlement-verification","solar-supplemental-review","solar-witness-test-package","frame-extension-method","fire-solve-convergence","les-mesh-resolution","mv-conveyance-study","data-hall-device-takeoff","division-26-specifications","heat-rejection-life-cycle-cost","cooling-water-flush-plan","wind-diaphragm-shear","seismic-diaphragm-shear","roof-deck-design","fill-compaction-acceptance","shoring-design-verification","emergency-spillway-check","pre-application-capacity-response","permission-to-operate-memo","backfeed-energization-reply","lv-cable-sizing"]' >> "$GITHUB_OUTPUT"
-          else
-            python3 -c 'import json,os; print("tasks="+json.dumps([t.strip() for t in os.environ["INPUT_TASKS"].split(",") if t.strip()]))' >> "$GITHUB_OUTPUT"
-          fi
+          python3 - <<'PY'
+          import json, os, sys
+          ALL = ["data-hall-mep-routing","fire-test-validation-memo",
+            "data-hall-mep-routing-offset","eor-review-corrections",
+            "foundation-strategy","landscape-sheet-revision",
+            "data-center-site-model","engineers-estimate-check",
+            "footing-settlement-verification",
+            "solar-supplemental-review","solar-witness-test-package",
+            "frame-extension-method","fire-solve-convergence",
+            "les-mesh-resolution","mv-conveyance-study",
+            "data-hall-device-takeoff","division-26-specifications",
+            "heat-rejection-life-cycle-cost",
+            "cooling-water-flush-plan","wind-diaphragm-shear",
+            "seismic-diaphragm-shear","roof-deck-design",
+            "fill-compaction-acceptance","shoring-design-verification",
+            "emergency-spillway-check",
+            "pre-application-capacity-response",
+            "permission-to-operate-memo","backfeed-energization-reply",
+            "lv-cable-sizing"]
+          raw = os.environ["INPUT_TASKS"].strip()
+          if raw == "all":
+              tasks = ALL
+          else:
+              tasks = []
+              for item in raw.split(","):
+                  item = item.strip()
+                  if item and item not in tasks:
+                      tasks.append(item)
+              unknown = [t for t in tasks if t not in ALL]
+              if unknown:
+                  print(f"unknown task ids refused: {unknown}")
+                  sys.exit(1)
+          if not tasks:
+              print("no tasks selected")
+              sys.exit(1)
+          try:
+              parallel = int(float(os.environ["INPUT_MAX_PARALLEL"]))
+          except ValueError:
+              parallel = 5
+          parallel = max(1, min(10, parallel))
+          with open(os.environ["GITHUB_OUTPUT"], "a") as fh:
+              fh.write("tasks=" + json.dumps(tasks) + "\n")
+              fh.write(f"max_parallel={parallel}\n")
+          print(f"{len(tasks)} task(s), max_parallel={parallel}")
+          PY
 
   eval:
     needs: plan
@@ -77,7 +171,7 @@ jobs:
     timeout-minutes: 355
     strategy:
       fail-fast: false
-      max-parallel: ${{ fromJSON(inputs.max_parallel) }}
+      max-parallel: ${{ fromJSON(needs.plan.outputs.max_parallel) }}
       matrix:
         task: ${{ fromJSON(needs.plan.outputs.tasks) }}
     env:
@@ -125,9 +219,11 @@ jobs:
           gate="$(openssl rand -hex 24)"
           echo "::add-mask::$gate"
           echo "PROXY_GATE=$gate" >> "$GITHUB_ENV"
-          PROXY_API_KEY="$gate" nohup python3 \
-            entry/tools/adaption_proxy.py --host 0.0.0.0 --port 8090 \
-            > proxy.log 2>&1 &
+          # python3 explicitly: the proxy file is not executable.
+          PROXY_API_KEY="$gate" \
+          PROXY_ALLOWED_MODELS="$DEV_MODEL,qwen3.5-397b" \
+            nohup python3 entry/tools/adaption_proxy.py \
+            --host 0.0.0.0 --port 8090 > proxy.log 2>&1 &
           for i in $(seq 1 30); do
             curl -fsS http://127.0.0.1:8090/health && break
             sleep 1
@@ -140,21 +236,28 @@ jobs:
           import os, pathlib, re
           p = pathlib.Path("entry/submission.yaml")
           text = p.read_text()
-          text = re.sub(r"^model_api:.*$",
+          text, n = re.subn(r"^model_api:.*$",
                         f"model_api: openai-compatible/{os.environ['DEV_MODEL']}",
                         text, flags=re.M)
+          assert n == 1, "model_api line not found exactly once"
           p.write_text(text)
           print("runner copy model_api set to openai-compatible dev model")
           PY
 
-      - name: Write env file (secret values never printed)
+      - name: Write env file, verify bridge and proxy health
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
         run: |
           bridge="$(docker network inspect bridge \
-            --format '{{(index .IPAM.Config 0).Gateway}}' 2>/dev/null \
-            || echo 172.17.0.1)"
+            --format '{{(index .IPAM.Config 0).Gateway}}' 2>/dev/null)"
+          if [ -z "$bridge" ]; then
+            echo "docker bridge gateway is empty; aborting"
+            exit 1
+          fi
           echo "docker bridge gateway: $bridge"
+          # Judge containers reach the proxy via the bridge IP; prove
+          # that route answers before spending any eval time.
+          curl -fsS "http://$bridge:8090/health"
           umask 077
           {
             printf 'HF_TOKEN=%s\n' "$HF_TOKEN"
@@ -165,40 +268,45 @@ jobs:
           } > local.env
           echo "env names set: $(cut -d= -f1 local.env | tr '\n' ' ')"
 
-      - name: Run one dev task (5 h 30 wrap inside the 6 h job cap)
+      - name: Run one dev task, encrypt bundle, delete plaintext
         id: eval
-        working-directory: kit
+        env:
+          ARTIFACT_PASSPHRASE: ${{ secrets.ARTIFACT_PASSPHRASE }}
         run: |
+          # Plaintext is deleted on every exit path of this step.
+          trap 'rm -rf bundle entry kit "run-$TASK" local.env \
+            proxy.log eval-stdout.log' EXIT
           set +e
-          timeout --signal=INT --kill-after=120 19800 \
+          (cd kit && timeout --signal=INT --kill-after=120 19800 \
             uv run python eval/run.py ../entry \
               --tasks "$TASK" \
               --trials 1 \
               --model-base-url http://localhost:8090/v1 \
               --env-file ../local.env \
-              --out "../run-$TASK"
+              --out "../run-$TASK") > eval-stdout.log 2>&1
           code=$?
+          set -e
           echo "eval exit code: $code"
-          echo "code=$code" >> "$GITHUB_OUTPUT"
-          exit 0
-
-      - name: Encrypt artifacts and results, delete plaintext
-        if: always()
-        env:
-          ARTIFACT_PASSPHRASE: ${{ secrets.ARTIFACT_PASSPHRASE }}
-        run: |
+          {
+            echo "### dev-eval $TASK ($DEV_MODEL)"
+            echo "- eval exit code: $code"
+            echo "- bundle: bundle-$TASK.tgz.enc"
+          } >> "$GITHUB_STEP_SUMMARY"
           mkdir -p bundle
           [ -d entry/artifacts ] && cp -r entry/artifacts bundle/ || true
-          for f in "run-$TASK/results.json" "run-$TASK/export.json"; do
-            [ -f "$f" ] && cp "$f" bundle/ || true
-          done
+          # The complete run (attempt*/ with deliverables and logs)
+          # travels inside the encryption so it can be re-graded and
+          # merged locally with kit artifacts --from.
+          [ -d "run-$TASK" ] && cp -r "run-$TASK" bundle/run || true
+          cp eval-stdout.log bundle/eval-stdout.log
+          if [ "$code" -ne 0 ] && [ -f proxy.log ]; then
+            tail -n 200 proxy.log > bundle/proxy-tail.log || true
+          fi
           printf 'task=%s\nmodel=%s\neval_exit=%s\n' \
-            "$TASK" "$DEV_MODEL" "${{ steps.eval.outputs.code }}" \
-            > bundle/run-info.txt
+            "$TASK" "$DEV_MODEL" "$code" > bundle/run-info.txt
           tar -czf - -C bundle . | openssl enc -aes-256-cbc -pbkdf2 \
-            -salt -pass env:ARTIFACT_PASSPHRASE \
+            -iter 600000 -salt -pass env:ARTIFACT_PASSPHRASE \
             -out "bundle-$TASK.tgz.enc"
-          rm -rf bundle entry "run-$TASK" local.env proxy.log
           ls -lh "bundle-$TASK.tgz.enc"
 
       - name: Upload encrypted bundle only
@@ -207,5 +315,13 @@ jobs:
         with:
           name: dev-${{ inputs.model }}-${{ matrix.task }}
           path: bundle-${{ matrix.task }}.tgz.enc
-          if-no-files-found: error
+          if-no-files-found: warn
           retention-days: 1
+
+      - name: Delete plaintext (always, even if earlier steps failed)
+        if: always()
+        run: |
+          rm -rf bundle entry kit "run-$TASK" local.env proxy.log \
+            eval-stdout.log
+          ls -lh "bundle-$TASK.tgz.enc" 2>/dev/null || \
+            echo "no encrypted bundle was produced"
