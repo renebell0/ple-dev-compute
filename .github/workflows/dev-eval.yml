@@ -1,0 +1,211 @@
+# PLE dev-set evaluation on GitHub-hosted runners (public compute repo).
+#
+# This repository contains ONLY this workflow and its README. The entry
+# (harness) lives in a private repository and is checked out per job
+# with a token secret; artifacts/results are encrypted with openssl
+# AES-256 before upload and plaintext is deleted, so nothing of the
+# harness, the dev tasks or the artifacts is public or in logs.
+# Manual dispatch only; nothing runs on push.
+#
+# Configuration (names only; values are GitHub secrets/variables that
+# Ale loads by hand, never committed):
+#   vars.ENTRY_REPO     owner/repo of the private entry repository
+#   vars.PLE_KIT_REPO   owner/repo of the PLE kit clone
+#   secrets.ENTRY_REPO_TOKEN   fine-grained PAT, read-only, entry repo
+#   secrets.HF_TOKEN           Hugging Face read token (gated dataset;
+#                              terms accepted on that account first)
+#   secrets.ADAPTION_API_KEY   Adaption key (dev model + judge via the
+#                              entry's tools/adaption_proxy.py)
+#   secrets.ARTIFACT_PASSPHRASE  passphrase for the encrypted bundle
+#
+# Model route (documented in the Writeup): dev artifacts are generated
+# on Adaption (personal API) through the proxy; judge is
+# qwen3.5-397b through the same proxy. The submitted entry keeps a
+# google-cloud/<id> model_api; only the runner copy is rewritten to
+# openai-compatible/<dev model> for the run.
+#
+# Known limits: standard runner 4 CPU / 16 GB RAM; the heaviest MCP
+# world tasks (~17 GB images) may not fit and score 0, declared.
+# Job cap is 6 h; eval is wrapped at 5 h 30 so encryption/upload
+# always has margin (a task needing the full 6 h is cut, declared).
+
+name: dev-eval
+
+on:
+  workflow_dispatch:
+    inputs:
+      model:
+        description: "Dev model on Adaption"
+        required: true
+        type: choice
+        options:
+          - glm-5.3-flash
+          - gemma-4-31b-it
+        default: glm-5.3-flash
+      tasks:
+        description: "Comma-separated task ids, or 'all' for the 29"
+        required: true
+        default: "data-center-site-model"
+      max_parallel:
+        description: "Matrix jobs at once (5-10 recommended)"
+        required: true
+        default: "5"
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      tasks: ${{ steps.pick.outputs.tasks }}
+    steps:
+      - id: pick
+        env:
+          INPUT_TASKS: ${{ inputs.tasks }}
+        run: |
+          if [ "$INPUT_TASKS" = "all" ]; then
+            echo 'tasks=["data-hall-mep-routing","fire-test-validation-memo","data-hall-mep-routing-offset","eor-review-corrections","foundation-strategy","landscape-sheet-revision","data-center-site-model","engineers-estimate-check","footing-settlement-verification","solar-supplemental-review","solar-witness-test-package","frame-extension-method","fire-solve-convergence","les-mesh-resolution","mv-conveyance-study","data-hall-device-takeoff","division-26-specifications","heat-rejection-life-cycle-cost","cooling-water-flush-plan","wind-diaphragm-shear","seismic-diaphragm-shear","roof-deck-design","fill-compaction-acceptance","shoring-design-verification","emergency-spillway-check","pre-application-capacity-response","permission-to-operate-memo","backfeed-energization-reply","lv-cable-sizing"]' >> "$GITHUB_OUTPUT"
+          else
+            python3 -c 'import json,os; print("tasks="+json.dumps([t.strip() for t in os.environ["INPUT_TASKS"].split(",") if t.strip()]))' >> "$GITHUB_OUTPUT"
+          fi
+
+  eval:
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    strategy:
+      fail-fast: false
+      max-parallel: ${{ fromJSON(inputs.max_parallel) }}
+      matrix:
+        task: ${{ fromJSON(needs.plan.outputs.tasks) }}
+    env:
+      TASK: ${{ matrix.task }}
+      DEV_MODEL: ${{ inputs.model }}
+    steps:
+      - name: Runner capacity (early abort if disk cannot hold images)
+        run: |
+          df -h /
+          free -m
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android \
+            /opt/ghc /usr/local/share/boost || true
+          df -h /
+          avail_gb=$(df --output=avail -BG / | tail -1 | tr -dc '0-9')
+          echo "free disk: ${avail_gb} GB"
+          if [ "$avail_gb" -lt 20 ]; then
+            echo "Less than 20 GB free: a ~17 GB MCP world image" \
+                 "cannot fit. Aborting this job early."
+            exit 1
+          fi
+
+      - name: Check out private entry (read-only token)
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ vars.ENTRY_REPO }}
+          token: ${{ secrets.ENTRY_REPO_TOKEN }}
+          path: entry
+          persist-credentials: false
+
+      - name: Check out PLE kit
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ vars.PLE_KIT_REPO }}
+          path: kit
+          persist-credentials: false
+
+      - name: Install uv and Harbor
+        uses: astral-sh/setup-uv@v5
+      - run: uv tool install harbor==0.20.0 --with websockets
+
+      - name: Start Adaption proxy (dev model + judge endpoint)
+        env:
+          ADAPTION_API_KEY: ${{ secrets.ADAPTION_API_KEY }}
+        run: |
+          gate="$(openssl rand -hex 24)"
+          echo "::add-mask::$gate"
+          echo "PROXY_GATE=$gate" >> "$GITHUB_ENV"
+          PROXY_API_KEY="$gate" nohup python3 \
+            entry/tools/adaption_proxy.py --host 0.0.0.0 --port 8090 \
+            > proxy.log 2>&1 &
+          for i in $(seq 1 30); do
+            curl -fsS http://127.0.0.1:8090/health && break
+            sleep 1
+          done
+          curl -fsS http://127.0.0.1:8090/health
+
+      - name: Point runner copy at the dev model (never committed)
+        run: |
+          python3 - <<'PY'
+          import os, pathlib, re
+          p = pathlib.Path("entry/submission.yaml")
+          text = p.read_text()
+          text = re.sub(r"^model_api:.*$",
+                        f"model_api: openai-compatible/{os.environ['DEV_MODEL']}",
+                        text, flags=re.M)
+          p.write_text(text)
+          print("runner copy model_api set to openai-compatible dev model")
+          PY
+
+      - name: Write env file (secret values never printed)
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          bridge="$(docker network inspect bridge \
+            --format '{{(index .IPAM.Config 0).Gateway}}' 2>/dev/null \
+            || echo 172.17.0.1)"
+          echo "docker bridge gateway: $bridge"
+          umask 077
+          {
+            printf 'HF_TOKEN=%s\n' "$HF_TOKEN"
+            printf 'MODEL_API_KEY=%s\n' "$PROXY_GATE"
+            printf 'JUDGE_BASE_URL=http://%s:8090/v1\n' "$bridge"
+            printf 'JUDGE_API_KEY=%s\n' "$PROXY_GATE"
+            printf 'JUDGE_MODEL=qwen3.5-397b\n'
+          } > local.env
+          echo "env names set: $(cut -d= -f1 local.env | tr '\n' ' ')"
+
+      - name: Run one dev task (5 h 30 wrap inside the 6 h job cap)
+        id: eval
+        working-directory: kit
+        run: |
+          set +e
+          timeout --signal=INT --kill-after=120 19800 \
+            uv run python eval/run.py ../entry \
+              --tasks "$TASK" \
+              --trials 1 \
+              --model-base-url http://localhost:8090/v1 \
+              --env-file ../local.env \
+              --out "../run-$TASK"
+          code=$?
+          echo "eval exit code: $code"
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+          exit 0
+
+      - name: Encrypt artifacts and results, delete plaintext
+        if: always()
+        env:
+          ARTIFACT_PASSPHRASE: ${{ secrets.ARTIFACT_PASSPHRASE }}
+        run: |
+          mkdir -p bundle
+          [ -d entry/artifacts ] && cp -r entry/artifacts bundle/ || true
+          for f in "run-$TASK/results.json" "run-$TASK/export.json"; do
+            [ -f "$f" ] && cp "$f" bundle/ || true
+          done
+          printf 'task=%s\nmodel=%s\neval_exit=%s\n' \
+            "$TASK" "$DEV_MODEL" "${{ steps.eval.outputs.code }}" \
+            > bundle/run-info.txt
+          tar -czf - -C bundle . | openssl enc -aes-256-cbc -pbkdf2 \
+            -salt -pass env:ARTIFACT_PASSPHRASE \
+            -out "bundle-$TASK.tgz.enc"
+          rm -rf bundle entry "run-$TASK" local.env proxy.log
+          ls -lh "bundle-$TASK.tgz.enc"
+
+      - name: Upload encrypted bundle only
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dev-${{ inputs.model }}-${{ matrix.task }}
+          path: bundle-${{ matrix.task }}.tgz.enc
+          if-no-files-found: error
+          retention-days: 1
